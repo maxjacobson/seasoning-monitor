@@ -7,6 +7,7 @@ workflows:
         - 'actions/checkout@v4.4.0'
         - 'actions/setup-go@v5.6.0'
         - 'extractions/setup-just@v2.0.0'
+    '.github/workflows/dependabot-auto-merge.yml': []
     '.github/workflows/verify-lockfile.yml':
         - 'actions/checkout@v7.0.1'
 dependencies:
