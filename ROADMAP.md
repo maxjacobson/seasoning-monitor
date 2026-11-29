@@ -63,3 +63,6 @@ them once they exist. Deliberately described, not implemented, here.
 - [x] Reboot the Pi from the TUI: an `R` binding, gated behind a confirmation,
       dispatches `sudo -n shutdown -r now`, waits for the boot id to change and
       `seasoning.service` to come back up, and reports how long it took.
+- [x] apt updates view: a `U` binding lists the upgradable packages verbatim
+      (`apt list --upgradable`) with a count, scrollable, and `y` streams a
+      confirmed `sudo apt full-upgrade -y` into the log pane.

@@ -23,6 +23,7 @@ const (
 	modeSummary mode = iota
 	modeLogs
 	modeConfirm
+	modeUpdates
 )
 
 const (
@@ -59,9 +60,12 @@ type Source interface {
 	Snapshot(ctx context.Context) (collect.Snapshot, error)
 	Stats(ctx context.Context) (collect.Stats, error)
 	Backup(ctx context.Context) (collect.Backup, error)
+	Updates(ctx context.Context) ([]string, error)
+	RefreshUpdates(ctx context.Context) ([]string, error)
 	StreamLogs(ctx context.Context, unit string, lines int) (io.ReadCloser, error)
 	StreamDeploy(ctx context.Context) (io.ReadCloser, error)
 	StreamReboot(ctx context.Context) (io.ReadCloser, error)
+	StreamUpgrade(ctx context.Context) (io.ReadCloser, error)
 	StreamNginxErrors(ctx context.Context, lines int) (io.ReadCloser, error)
 }
 
@@ -85,22 +89,32 @@ type Model struct {
 	backupErr     error
 	backupLoading bool
 
+	updates        []string
+	updatesErr     error
+	updatesLoading bool
+	// updatesRefreshing is set while r is refreshing the package lists, so
+	// the header can say "refreshing" rather than "checking".
+	updatesRefreshing bool
+	updatesY          int
+
 	width, height int
 	selected      int
 
-	mode          mode
-	logUnit       string
-	logTitle      string
-	logDeploy     bool
-	logReboot     bool
-	confirmReboot bool
-	logLines      []string
-	logErr        error
-	logStreamOn   bool
-	logDone       bool
-	logFollow     bool
-	logY          int
-	logX          int
+	mode           mode
+	logUnit        string
+	logTitle       string
+	logDeploy      bool
+	logReboot      bool
+	logUpgrade     bool
+	confirmReboot  bool
+	confirmUpgrade bool
+	logLines       []string
+	logErr         error
+	logStreamOn    bool
+	logDone        bool
+	logFollow      bool
+	logY           int
+	logX           int
 
 	logGen    int
 	logCh     chan logItem
@@ -191,6 +205,12 @@ type backupMsg struct {
 // backupTickMsg triggers a periodic backup refresh.
 type backupTickMsg time.Time
 
+// updatesMsg carries the upgradable package lines (or a collection error).
+type updatesMsg struct {
+	lines []string
+	err   error
+}
+
 func (m Model) load() tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(m.ctx, 30*time.Second)
@@ -215,6 +235,26 @@ func (m Model) loadBackup() tea.Cmd {
 		defer cancel()
 		backup, err := m.source.Backup(ctx)
 		return backupMsg{backup: backup, err: err}
+	}
+}
+
+func (m Model) loadUpdates(refresh bool) tea.Cmd {
+	return func() tea.Msg {
+		timeout := 30 * time.Second
+		var lines []string
+		var err error
+		if refresh {
+			// apt update hits the network, so it gets a longer leash.
+			timeout = 60 * time.Second
+			ctx, cancel := context.WithTimeout(m.ctx, timeout)
+			defer cancel()
+			lines, err = m.source.RefreshUpdates(ctx)
+		} else {
+			ctx, cancel := context.WithTimeout(m.ctx, timeout)
+			defer cancel()
+			lines, err = m.source.Updates(ctx)
+		}
+		return updatesMsg{lines: lines, err: err}
 	}
 }
 
@@ -289,6 +329,14 @@ func (m Model) openRebootStream(gen int) tea.Cmd {
 	source := m.source
 	return m.openStream(gen, "reboot", func(ctx context.Context) (io.ReadCloser, error) {
 		return source.StreamReboot(ctx)
+	})
+}
+
+// openUpgradeStream runs the apt full-upgrade.
+func (m Model) openUpgradeStream(gen int) tea.Cmd {
+	source := m.source
+	return m.openStream(gen, "upgrade", func(ctx context.Context) (io.ReadCloser, error) {
+		return source.StreamUpgrade(ctx)
 	})
 }
 
@@ -421,6 +469,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.backupLoading = true
 		return m, tea.Batch(m.loadBackup(), m.backupTick())
 
+	case updatesMsg:
+		m.updatesLoading = false
+		m.updatesRefreshing = false
+		m.updatesErr = msg.err
+		m.updates = msg.lines
+		m.updatesY = 0
+		return m, nil
+
 	case tea.KeyPressMsg:
 		return m.handleKey(msg)
 	}
@@ -437,8 +493,8 @@ func (m *Model) stopLogStream() {
 }
 
 // resetLogPane clears the log pane for a new stream: unit and title identify
-// it. Callers set logDeploy or logReboot right after, since only they know
-// which mutating stream they are opening.
+// it. Callers set logDeploy, logReboot, or logUpgrade right after, since only
+// they know which mutating stream they are opening.
 func (m *Model) resetLogPane(unit, title string) {
 	m.stopLogStream()
 	m.logGen++
@@ -447,6 +503,7 @@ func (m *Model) resetLogPane(unit, title string) {
 	m.logTitle = title
 	m.logDeploy = false
 	m.logReboot = false
+	m.logUpgrade = false
 	m.logLines = nil
 	m.logErr = nil
 	m.logDone = false
@@ -475,6 +532,15 @@ func (m *Model) startReboot() tea.Cmd {
 	m.resetLogPane("reboot", "reboot")
 	m.logReboot = true
 	return m.openRebootStream(m.logGen)
+}
+
+// startUpgrade begins the apt full-upgrade stream in the log pane. It is only
+// reached after the user confirms. Closing the view cancels the stream, but
+// apt on the remote side may keep running and finish on its own.
+func (m *Model) startUpgrade() tea.Cmd {
+	m.resetLogPane("upgrade", "upgrade: apt")
+	m.logUpgrade = true
+	return m.openUpgradeStream(m.logGen)
 }
 
 // openNginxErrors streams the filtered nginx error log in the log pane. It is
@@ -532,6 +598,10 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				// Restarting a reboot would reboot the host again, so r does
 				// nothing here.
 				return m, nil
+			case m.logUpgrade:
+				// Restarting the upgrade could run a second apt while the
+				// first is still holding dpkg's locks, so r does nothing here.
+				return m, nil
 			case m.logUnit == "nginx":
 				return m, m.openNginxErrors()
 			default:
@@ -542,11 +612,44 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
+	if m.mode == modeUpdates {
+		switch key {
+		case "q", "esc", "backspace":
+			m.mode = modeSummary
+		case "up", "k":
+			if m.updatesY > 0 {
+				m.updatesY--
+			}
+		case "down", "j":
+			m.updatesY++
+			m.clampUpdates()
+		case "g":
+			m.updatesY = 0
+		case "G":
+			m.updatesY = max(len(m.updates)-m.updatesVisible(), 0)
+		case "r":
+			if !m.updatesLoading {
+				m.updatesLoading = true
+				m.updatesRefreshing = true
+				return m, m.loadUpdates(true)
+			}
+		case "y":
+			if len(m.updates) > 0 {
+				m.mode = modeConfirm
+				m.confirmUpgrade = true
+			}
+		}
+		return m, nil
+	}
+
 	if m.mode == modeConfirm {
 		switch key {
 		case "y", "enter":
 			if m.confirmReboot {
 				return m, m.startReboot()
+			}
+			if m.confirmUpgrade {
+				return m, m.startUpgrade()
 			}
 			return m, m.startDeploy()
 		case "n", "q", "esc", "backspace":
@@ -579,6 +682,15 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "R":
 		m.mode = modeConfirm
 		m.confirmReboot = true
+	case "U":
+		m.mode = modeUpdates
+		m.updatesY = 0
+		m.logX = 0
+		if !m.updatesLoading {
+			m.updatesLoading = true
+			m.updatesRefreshing = false
+			return m, m.loadUpdates(false)
+		}
 	case "enter":
 		if len(m.snap.Services) == 0 {
 			return m, nil
@@ -596,6 +708,8 @@ func (m Model) View() tea.View {
 		content = m.viewLogs()
 	case modeConfirm:
 		content = m.viewConfirm()
+	case modeUpdates:
+		content = m.viewUpdates()
 	default:
 		content = m.viewSummary()
 	}
@@ -622,6 +736,18 @@ func (m Model) viewConfirm() string {
 		b.WriteString(dimStyle.Render("y confirm  n cancel"))
 		return b.String()
 	}
+	if m.confirmUpgrade {
+		b.WriteString(titleStyle.Render(fmt.Sprintf("upgrade %d packages?", len(m.updates))))
+		b.WriteString("\n\n")
+		b.WriteString(warnStyle.Render("Runs apt full-upgrade on the host, applying every available upgrade. This can install, remove, and reconfigure packages."))
+		b.WriteString("\n\n")
+		b.WriteString(labelStyle.Render("command"))
+		b.WriteString("\n")
+		b.WriteString(dimStyle.Render("  " + collect.UpgradeCommand))
+		b.WriteString("\n\n")
+		b.WriteString(dimStyle.Render("y confirm  n cancel"))
+		return b.String()
+	}
 	b.WriteString(titleStyle.Render("deploy seasoning?"))
 	b.WriteString("\n\n")
 	b.WriteString(warnStyle.Render("Updates the app checkout, runs migrations, and restarts the Rails service."))
@@ -636,7 +762,7 @@ func (m Model) viewConfirm() string {
 
 // busy reports whether any background work is in flight.
 func (m Model) busy() bool {
-	if m.loading || m.statsLoading {
+	if m.loading || m.statsLoading || m.updatesLoading {
 		return true
 	}
 	// Opening or restarting a log stream counts as connecting until the
@@ -688,9 +814,9 @@ func (m Model) viewSummary() string {
 	}
 
 	b.WriteString("\n")
-	hint := "j/k move  enter logs  e errors  R reboot  r refresh  q quit"
+	hint := "j/k move  enter logs  e errors  U updates  R reboot  r refresh  q quit"
 	if m.selected < len(m.snap.Services) && m.snap.Services[m.selected].IsApp() {
-		hint = "j/k move  enter logs  e errors  d deploy  R reboot  r refresh  q quit"
+		hint = "j/k move  enter logs  e errors  d deploy  U updates  R reboot  r refresh  q quit"
 	}
 	b.WriteString(dimStyle.Render(hint))
 	return b.String()
@@ -706,6 +832,84 @@ func (m Model) viewMetrics() string {
 		lines = append(lines, metricLine("uptime", m.snap.Uptime, goodStyle))
 	}
 	return panelStyle.Render(strings.Join(lines, "\n"))
+}
+
+// viewUpdates shows the upgradable package lines from `apt list
+// --upgradable`, verbatim, with the count in the header. The lines are
+// treated as opaque text: nothing is parsed out of them.
+func (m Model) viewUpdates() string {
+	var b strings.Builder
+	b.WriteString(titleStyle.Render("apt updates"))
+	switch {
+	case m.updatesErr != nil:
+		b.WriteString("  ")
+		b.WriteString(badStyle.Render("● failed"))
+	case m.updatesLoading && m.updatesRefreshing:
+		b.WriteString("  ")
+		b.WriteString(dimStyle.Render("refreshing"))
+	case m.updatesLoading:
+		b.WriteString("  ")
+		b.WriteString(dimStyle.Render("checking"))
+	case len(m.updates) == 0:
+		b.WriteString("  ")
+		b.WriteString(goodStyle.Render("● up to date"))
+	default:
+		b.WriteString("  ")
+		b.WriteString(warnStyle.Render(fmt.Sprintf("● %d upgradable", len(m.updates))))
+	}
+	b.WriteString("\n\n")
+
+	switch {
+	case m.updatesErr != nil:
+		b.WriteString(badStyle.Render(m.updatesErr.Error()))
+		b.WriteString("\n")
+	case m.updatesLoading && len(m.updates) == 0:
+		if m.updatesRefreshing {
+			b.WriteString(dimStyle.Render("(refreshing package lists over the network)"))
+		} else {
+			b.WriteString(dimStyle.Render("(checking for upgradable packages)"))
+		}
+		b.WriteString("\n")
+	case len(m.updates) == 0:
+		b.WriteString(goodStyle.Render("everything is up to date"))
+		b.WriteString("\n")
+	default:
+		start := m.updatesY
+		end := min(start+m.updatesVisible(), len(m.updates))
+		for _, line := range m.updates[start:end] {
+			b.WriteString(m.sliceLine(line))
+			b.WriteString("\n")
+		}
+		if hidden := len(m.updates) - end; hidden > 0 {
+			b.WriteString(dimStyle.Render(fmt.Sprintf("(%d more below)", hidden)))
+			b.WriteString("\n")
+		}
+	}
+
+	b.WriteString("\n")
+	b.WriteString(dimStyle.Render("j/k scroll  g/G top/bottom  r refresh  y upgrade  esc back  q quit"))
+	return b.String()
+}
+
+// updatesVisible is how many upgrade lines fit between the header and the
+// hint line.
+func (m Model) updatesVisible() int {
+	visible := m.height - 6
+	if visible < 1 {
+		return 20
+	}
+	return visible
+}
+
+// clampUpdates keeps the scroll offset inside the list.
+func (m *Model) clampUpdates() {
+	maxStart := max(len(m.updates)-m.updatesVisible(), 0)
+	if m.updatesY > maxStart {
+		m.updatesY = maxStart
+	}
+	if m.updatesY < 0 {
+		m.updatesY = 0
+	}
 }
 
 func (m Model) viewStats() string {
@@ -1028,8 +1232,8 @@ func (m Model) streamStatus() string {
 		what = "deploy"
 	} else if m.logReboot {
 		what = "reboot"
-	} else if m.logReboot {
-		what = "reboot"
+	} else if m.logUpgrade {
+		what = "upgrade"
 	}
 	switch {
 	case m.logErr != nil:

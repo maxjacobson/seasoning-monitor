@@ -62,6 +62,7 @@ refresh on demand.
 | `enter`     | follow logs for the selected unit |
 | `e`         | follow the nginx error log         |
 | `d`         | deploy the app (app row, confirmed) |
+| `U`         | apt updates view                     |
 | `R`         | reboot the Pi (confirmed)         |
 | `esc`       | back to the summary               |
 | `r`         | refresh (or restart the log stream) |
@@ -101,6 +102,16 @@ view stops the waiting, not the reboot. It needs a sudoers rule on the Pi
 granting the ssh user passwordless `shutdown`, since the ssh session is
 non-interactive; otherwise the command fails fast with `sudo: a password is
 required`. See `internal/collect/reboot.go`.
+
+The updates view (`U`) runs `apt list --upgradable` — read-only, no sudo
+needed — and shows the count with the raw apt lines, verbatim and scrollable.
+Since that reads the package lists the host already cached, `r` refreshes
+them first (`sudo apt update -qq`, network) and re-lists, so the count
+reflects what the mirrors currently offer. Pressing `y` opens the usual
+confirmation and then streams `sudo apt full-upgrade -y` into the log pane;
+`-y` answers apt's prompt because the ssh session is non-interactive. The
+lines are treated as unstructured text: the monitor counts them, but parses
+nothing out of them. See `internal/collect/updates.go`.
 
 The summary and the stats refresh on separate timers. Traffic is counted by
 scanning the journal for the last 24 hours, which is the most expensive thing

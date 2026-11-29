@@ -3,6 +3,7 @@ package ui
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -690,9 +691,14 @@ func (c *closingReader) Read(p []byte) (int, error) { return c.r.Read(p) }
 func (c *closingReader) Close() error               { return c.err }
 
 type fakeSource struct {
-	deploy io.ReadCloser
-	reboot io.ReadCloser
-	nginx  io.ReadCloser
+	deploy     io.ReadCloser
+	reboot     io.ReadCloser
+	upgrade    io.ReadCloser
+	updates    []string
+	updatesErr error
+	refresh    []string
+	refreshErr error
+	nginx      io.ReadCloser
 }
 
 func (f fakeSource) Snapshot(context.Context) (collect.Snapshot, error) {
@@ -703,8 +709,11 @@ func (f fakeSource) Backup(context.Context) (collect.Backup, error) { return col
 func (f fakeSource) StreamLogs(context.Context, string, int) (io.ReadCloser, error) {
 	return io.NopCloser(strings.NewReader("")), nil
 }
-func (f fakeSource) StreamDeploy(context.Context) (io.ReadCloser, error) { return f.deploy, nil }
-func (f fakeSource) StreamReboot(context.Context) (io.ReadCloser, error) { return f.reboot, nil }
+func (f fakeSource) StreamDeploy(context.Context) (io.ReadCloser, error)  { return f.deploy, nil }
+func (f fakeSource) StreamReboot(context.Context) (io.ReadCloser, error)  { return f.reboot, nil }
+func (f fakeSource) StreamUpgrade(context.Context) (io.ReadCloser, error) { return f.upgrade, nil }
+func (f fakeSource) Updates(context.Context) ([]string, error)            { return f.updates, f.updatesErr }
+func (f fakeSource) RefreshUpdates(context.Context) ([]string, error)     { return f.refresh, f.refreshErr }
 func (f fakeSource) StreamNginxErrors(context.Context, int) (io.ReadCloser, error) {
 	return f.nginx, nil
 }
@@ -933,5 +942,314 @@ func TestDeployConfirmAfterCancelledReboot(t *testing.T) {
 	m, _ = updateCmd(m, runeKey('y'))
 	if !m.logDeploy || m.logReboot {
 		t.Fatalf("y after d should deploy, deploy=%v reboot=%v", m.logDeploy, m.logReboot)
+	}
+}
+
+func sampleUpdates() []string {
+	return []string{
+		"bash/stable 5.2.15-2+b4 arm64 [upgradable from: 5.2.15-2+b3]",
+		"libssl3/stable 3.0.15-1~deb12u1 arm64 [upgradable from: 3.0.13-1~deb12u1]",
+	}
+}
+
+func TestUpdatesViewListsPackages(t *testing.T) {
+	src := fakeSource{updates: sampleUpdates()}
+	m := New(context.Background(), src, 0, 0, 0)
+	m = update(m, tea.WindowSizeMsg{Width: 120, Height: 40})
+	m = update(m, snapshotMsg{snap: sampleSnapshot()})
+
+	m, cmd := updateCmd(m, runeKey('U'))
+	if m.mode != modeUpdates {
+		t.Fatalf("U should open the updates view, mode = %v", m.mode)
+	}
+	if cmd == nil {
+		t.Fatalf("U should start the check")
+	}
+	if !m.updatesLoading {
+		t.Errorf("entering the view should mark the check as loading")
+	}
+	if !strings.Contains(m.View().Content, "checking") {
+		t.Errorf("the view should show the check in progress:\n%s", m.View().Content)
+	}
+
+	m = update(m, updatesMsg{lines: sampleUpdates()})
+	if m.updatesLoading {
+		t.Fatalf("the check should be done")
+	}
+	view := m.View().Content
+	if !strings.Contains(view, "2 upgradable") {
+		t.Errorf("the count should be shown:\n%s", view)
+	}
+	for _, want := range sampleUpdates() {
+		if !strings.Contains(view, want) {
+			t.Errorf("the raw apt line should be shown verbatim:\n%s", view)
+		}
+	}
+}
+
+func TestUpdatesViewScrollsAndClamps(t *testing.T) {
+	m := New(context.Background(), fakeSource{updates: sampleUpdates()}, 0, 0, 0)
+	m = update(m, tea.WindowSizeMsg{Width: 120, Height: 40})
+	m = update(m, snapshotMsg{snap: sampleSnapshot()})
+	m = update(m, runeKey('U'))
+	m = update(m, updatesMsg{lines: sampleUpdates()})
+
+	m = update(m, runeKey('j'))
+	if m.updatesY != 0 {
+		t.Errorf("scrolling past a short list should clamp, updatesY = %d", m.updatesY)
+	}
+
+	long := make([]string, 60)
+	for i := range long {
+		long[i] = fmt.Sprintf("pkg%d/stable 1.%d arm64 [upgradable from: 1.%d]", i, i, i-1)
+	}
+	m = update(m, updatesMsg{lines: long})
+	for range 10 {
+		m = update(m, runeKey('j'))
+	}
+	if m.updatesY != 10 {
+		t.Errorf("updatesY = %d, want 10", m.updatesY)
+	}
+	if !strings.Contains(m.View().Content, "(16 more below)") {
+		t.Errorf("the hidden remainder should be signalled:\n%s", m.View().Content)
+	}
+	m = update(m, runeKey('G'))
+	if m.updatesY != 60-m.updatesVisible() {
+		t.Errorf("G should jump to the bottom, updatesY = %d", m.updatesY)
+	}
+}
+
+func TestUpdatesViewUpToDate(t *testing.T) {
+	m := New(context.Background(), fakeSource{}, 0, 0, 0)
+	m = update(m, tea.WindowSizeMsg{Width: 120, Height: 40})
+	m = update(m, snapshotMsg{snap: sampleSnapshot()})
+	m = update(m, runeKey('U'))
+	m = update(m, updatesMsg{})
+
+	if !strings.Contains(m.View().Content, "up to date") {
+		t.Errorf("an empty list should read as up to date:\n%s", m.View().Content)
+	}
+
+	m, cmd := updateCmd(m, runeKey('y'))
+	if m.mode != modeUpdates || cmd != nil {
+		t.Errorf("y with nothing to upgrade must not open a confirmation, mode = %v", m.mode)
+	}
+}
+
+func TestUpdatesViewShowsError(t *testing.T) {
+	src := fakeSource{updatesErr: errors.New("ssh pi: connection refused")}
+	m := New(context.Background(), src, 0, 0, 0)
+	m = update(m, tea.WindowSizeMsg{Width: 120, Height: 40})
+	m = update(m, snapshotMsg{snap: sampleSnapshot()})
+	m = update(m, runeKey('U'))
+	m = update(m, updatesMsg{err: errors.New("ssh pi: connection refused")})
+
+	if !strings.Contains(m.View().Content, "connection refused") {
+		t.Errorf("the error should be shown:\n%s", m.View().Content)
+	}
+	m, cmd := updateCmd(m, runeKey('y'))
+	if m.mode != modeUpdates || cmd != nil {
+		t.Errorf("y after a failed check must not open a confirmation, mode = %v", m.mode)
+	}
+}
+
+func TestUpdatesViewBack(t *testing.T) {
+	m := New(context.Background(), fakeSource{}, 0, 0, 0)
+	m = update(m, snapshotMsg{snap: sampleSnapshot()})
+	m = update(m, runeKey('U'))
+
+	m = update(m, key(tea.Key{Code: tea.KeyEscape}))
+	if m.mode != modeSummary {
+		t.Errorf("esc should return to the summary, mode = %v", m.mode)
+	}
+}
+
+func TestUpdatesRefreshRunsAptUpdateFirst(t *testing.T) {
+	stale := []string{"bash/stable 5.2.15-2+b4 arm64 [upgradable from: 5.2.15-2+b3]"}
+	fresh := []string{
+		"bash/stable 5.2.15-2+b4 arm64 [upgradable from: 5.2.15-2+b3]",
+		"libssl3/stable 3.0.15-1~deb12u1 arm64 [upgradable from: 3.0.13-1~deb12u1]",
+	}
+	m := New(context.Background(), fakeSource{updates: stale, refresh: fresh}, 0, 0, 0)
+	m = update(m, tea.WindowSizeMsg{Width: 120, Height: 40})
+	m = update(m, snapshotMsg{snap: sampleSnapshot()})
+	m = update(m, runeKey('U'))
+	m = update(m, updatesMsg{lines: stale})
+
+	m, cmd := updateCmd(m, runeKey('r'))
+	if cmd == nil {
+		t.Fatalf("r should refresh the list")
+	}
+	if !m.updatesLoading || !m.updatesRefreshing {
+		t.Errorf("r should mark the refresh as loading, loading=%v refreshing=%v", m.updatesLoading, m.updatesRefreshing)
+	}
+	if !strings.Contains(m.View().Content, "refreshing") {
+		t.Errorf("the header should say refreshing while apt update runs:\n%s", m.View().Content)
+	}
+
+	m = update(m, updatesMsg{lines: fresh})
+	if m.updatesRefreshing || m.updatesLoading {
+		t.Fatalf("the refresh should be done")
+	}
+	view := m.View().Content
+	if !strings.Contains(view, "2 upgradable") {
+		t.Errorf("the refreshed count should be shown:\n%s", view)
+	}
+	if !strings.Contains(view, "libssl3") {
+		t.Errorf("the refreshed list should replace the stale one:\n%s", view)
+	}
+}
+
+func TestUpdatesRefreshErrorShown(t *testing.T) {
+	m := New(context.Background(), fakeSource{refreshErr: errors.New("refreshing package lists: connection timed out")}, 0, 0, 0)
+	m = update(m, tea.WindowSizeMsg{Width: 120, Height: 40})
+	m = update(m, snapshotMsg{snap: sampleSnapshot()})
+	m = update(m, runeKey('U'))
+	m = update(m, updatesMsg{})
+
+	m, cmd := updateCmd(m, runeKey('r'))
+	if cmd == nil {
+		t.Fatalf("r should start a refresh")
+	}
+	m = update(m, updatesMsg{err: errors.New("refreshing package lists: connection timed out")})
+	if !strings.Contains(m.View().Content, "refreshing package lists: connection timed out") {
+		t.Errorf("a failed apt update should surface its error:\n%s", m.View().Content)
+	}
+}
+
+func TestUpgradeAsksForConfirmation(t *testing.T) {
+	m := New(context.Background(), fakeSource{updates: sampleUpdates()}, 0, 0, 0)
+	m = update(m, tea.WindowSizeMsg{Width: 120, Height: 40})
+	m = update(m, snapshotMsg{snap: sampleSnapshot()})
+	m = update(m, runeKey('U'))
+	m = update(m, updatesMsg{lines: sampleUpdates()})
+
+	m, cmd := updateCmd(m, runeKey('y'))
+	if m.mode != modeConfirm {
+		t.Fatalf("y should open the confirmation, mode = %v", m.mode)
+	}
+	if !m.confirmUpgrade {
+		t.Errorf("the confirmation should know it is an upgrade")
+	}
+	if cmd != nil {
+		t.Errorf("the confirmation step must not start work yet")
+	}
+	view := m.View().Content
+	for _, want := range []string{"upgrade 2 packages?", collect.UpgradeCommand, "y confirm"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("confirmation missing %q\n%s", want, view)
+		}
+	}
+}
+
+func TestUpgradeConfirmStartsStream(t *testing.T) {
+	m := New(context.Background(), fakeSource{updates: sampleUpdates()}, 0, 0, 0)
+	m = update(m, tea.WindowSizeMsg{Width: 120, Height: 40})
+	m = update(m, snapshotMsg{snap: sampleSnapshot()})
+	m = update(m, runeKey('U'))
+	m = update(m, updatesMsg{lines: sampleUpdates()})
+	m = update(m, runeKey('y'))
+
+	m, cmd := updateCmd(m, runeKey('y'))
+	if cmd == nil {
+		t.Fatalf("confirming should start the upgrade stream")
+	}
+	if m.mode != modeLogs {
+		t.Errorf("upgrade should open the log pane, mode = %v", m.mode)
+	}
+	if m.logUnit != "upgrade" || m.logTitle != "upgrade: apt" {
+		t.Errorf("upgrade pane identity = %q / %q", m.logUnit, m.logTitle)
+	}
+	if !m.logUpgrade || m.logDeploy || m.logReboot {
+		t.Errorf("pane flags: upgrade=%v deploy=%v reboot=%v", m.logUpgrade, m.logDeploy, m.logReboot)
+	}
+}
+
+func TestUpgradeCancelReturnsToSummary(t *testing.T) {
+	m := New(context.Background(), fakeSource{updates: sampleUpdates()}, 0, 0, 0)
+	m = update(m, snapshotMsg{snap: sampleSnapshot()})
+	m = update(m, runeKey('U'))
+	m = update(m, updatesMsg{lines: sampleUpdates()})
+	m = update(m, runeKey('y'))
+	m = update(m, key(tea.Key{Code: tea.KeyEscape}))
+
+	if m.mode != modeSummary {
+		t.Errorf("escape should cancel the upgrade, mode = %v", m.mode)
+	}
+	if m.logUnit == "upgrade" {
+		t.Errorf("cancelling must not start the upgrade stream")
+	}
+}
+
+func TestUpgradeRestartDoesNotUpgradeAgain(t *testing.T) {
+	src := fakeSource{upgrade: &closingReader{r: strings.NewReader("Reading package lists... Done\n")}}
+	m := New(context.Background(), src, 0, 0, 0)
+	m = update(m, snapshotMsg{snap: sampleSnapshot()})
+	m = update(m, runeKey('U'))
+	m = update(m, updatesMsg{lines: sampleUpdates()})
+	m = update(m, runeKey('y'))
+	m, _ = updateCmd(m, runeKey('y'))
+
+	if !m.logUpgrade {
+		t.Fatalf("upgrade pane should be flagged as an upgrade")
+	}
+	gen := m.logGen
+	m, cmd := updateCmd(m, runeKey('r'))
+	if cmd != nil {
+		t.Errorf("r must not restart the upgrade")
+	}
+	if m.logGen != gen || m.logTitle != "upgrade: apt" {
+		t.Errorf("r must leave the pane alone, gen %d -> %d, title %q", gen, m.logGen, m.logTitle)
+	}
+}
+
+func TestUpgradeStreamReportsSuccess(t *testing.T) {
+	src := fakeSource{upgrade: &closingReader{r: strings.NewReader("Setting up bash (5.2.15-2+b4) ...\n")}}
+	m := New(context.Background(), src, 0, 0, 0)
+	m = update(m, tea.WindowSizeMsg{Width: 120, Height: 40})
+	m = update(m, snapshotMsg{snap: sampleSnapshot()})
+	m = update(m, runeKey('U'))
+	m = update(m, updatesMsg{lines: sampleUpdates()})
+	m = update(m, runeKey('y'))
+	m, cmd := updateCmd(m, runeKey('y'))
+
+	m = drain(m, cmd)
+	if !m.logDone || m.logErr != nil {
+		t.Fatalf("expected a clean finish, done=%v err=%v", m.logDone, m.logErr)
+	}
+	if !strings.Contains(m.View().Content, "upgrade finished successfully") {
+		t.Errorf("expected a success banner:\n%s", m.View().Content)
+	}
+}
+
+func TestUpgradeStreamReportsFailure(t *testing.T) {
+	src := fakeSource{upgrade: &closingReader{r: strings.NewReader("E: Could not get lock\n"), err: errors.New("exit status 100")}}
+	m := New(context.Background(), src, 0, 0, 0)
+	m = update(m, tea.WindowSizeMsg{Width: 120, Height: 40})
+	m = update(m, snapshotMsg{snap: sampleSnapshot()})
+	m = update(m, runeKey('U'))
+	m = update(m, updatesMsg{lines: sampleUpdates()})
+	m = update(m, runeKey('y'))
+	m, cmd := updateCmd(m, runeKey('y'))
+
+	m = drain(m, cmd)
+	if !m.logDone || m.logErr == nil {
+		t.Fatalf("expected the stream to finish with an error, done=%v err=%v", m.logDone, m.logErr)
+	}
+	if !strings.Contains(m.View().Content, "upgrade failed: exit status 100") {
+		t.Errorf("expected a failure banner:\n%s", m.View().Content)
+	}
+}
+
+func TestSummaryHintAdvertisesViews(t *testing.T) {
+	m := New(context.Background(), collect.Collector{}, 0, 0, 0)
+	m = update(m, tea.WindowSizeMsg{Width: 120, Height: 40})
+	m = update(m, snapshotMsg{snap: sampleSnapshot()})
+
+	view := m.View().Content
+	for _, want := range []string{"U updates", "R reboot", "d deploy"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("the app row hint should advertise %q:\n%s", want, view)
+		}
 	}
 }
