@@ -60,3 +60,6 @@ them once they exist. Deliberately described, not implemented, here.
       volatile journal, which rebooting the Pi wipes.
 - [x] nginx error drilldown — `e` from the summary follows the filtered nginx
       error log live in the log pane, the same viewer unit journals use.
+- [x] Reboot the Pi from the TUI: an `R` binding, gated behind a confirmation,
+      dispatches `sudo -n shutdown -r now`, waits for the boot id to change and
+      `seasoning.service` to come back up, and reports how long it took.

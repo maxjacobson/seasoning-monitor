@@ -61,6 +61,8 @@ refresh on demand.
 | `g` / `G`   | jump to top / bottom (follow)   |
 | `enter`     | follow logs for the selected unit |
 | `e`         | follow the nginx error log         |
+| `d`         | deploy the app (app row, confirmed) |
+| `R`         | reboot the Pi (confirmed)         |
 | `esc`       | back to the summary               |
 | `r`         | refresh (or restart the log stream) |
 | `q`         | quit                            |
@@ -89,6 +91,16 @@ line at a time. Closing the view cancels the stream. See `internal/ui/ui.go`.
 The nginx error view (`e`) is the same mechanism pointed at a different source:
 `tail -f /var/log/nginx/error.log`, filtered to the error levels the health
 checks count. See `internal/collect/collect.go`.
+
+Rebooting (`R`) is the one command that touches the whole host: after a
+confirmation it runs `sudo -n shutdown -r now`, then waits for the Pi to come
+back by watching `/proc/sys/kernel/random/boot_id` change, and finally for
+`seasoning.service` to report active, streaming one progress line per phase
+into the log pane and reporting the total time to come back up. Closing the
+view stops the waiting, not the reboot. It needs a sudoers rule on the Pi
+granting the ssh user passwordless `shutdown`, since the ssh session is
+non-interactive; otherwise the command fails fast with `sudo: a password is
+required`. See `internal/collect/reboot.go`.
 
 The summary and the stats refresh on separate timers. Traffic is counted by
 scanning the journal for the last 24 hours, which is the most expensive thing

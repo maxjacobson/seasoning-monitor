@@ -61,6 +61,7 @@ type Source interface {
 	Backup(ctx context.Context) (collect.Backup, error)
 	StreamLogs(ctx context.Context, unit string, lines int) (io.ReadCloser, error)
 	StreamDeploy(ctx context.Context) (io.ReadCloser, error)
+	StreamReboot(ctx context.Context) (io.ReadCloser, error)
 	StreamNginxErrors(ctx context.Context, lines int) (io.ReadCloser, error)
 }
 
@@ -87,17 +88,19 @@ type Model struct {
 	width, height int
 	selected      int
 
-	mode        mode
-	logUnit     string
-	logTitle    string
-	logDeploy   bool
-	logLines    []string
-	logErr      error
-	logStreamOn bool
-	logDone     bool
-	logFollow   bool
-	logY        int
-	logX        int
+	mode          mode
+	logUnit       string
+	logTitle      string
+	logDeploy     bool
+	logReboot     bool
+	confirmReboot bool
+	logLines      []string
+	logErr        error
+	logStreamOn   bool
+	logDone       bool
+	logFollow     bool
+	logY          int
+	logX          int
 
 	logGen    int
 	logCh     chan logItem
@@ -281,6 +284,14 @@ func (m Model) openDeployStream(gen int) tea.Cmd {
 	})
 }
 
+// openRebootStream dispatches the reboot and follows its progress.
+func (m Model) openRebootStream(gen int) tea.Cmd {
+	source := m.source
+	return m.openStream(gen, "reboot", func(ctx context.Context) (io.ReadCloser, error) {
+		return source.StreamReboot(ctx)
+	})
+}
+
 // openNginxErrorStream tails the filtered nginx error log.
 func (m Model) openNginxErrorStream(gen int) tea.Cmd {
 	source := m.source
@@ -426,14 +437,16 @@ func (m *Model) stopLogStream() {
 }
 
 // resetLogPane clears the log pane for a new stream: unit and title identify
-// it, deploy records whether the stream is the mutating deploy.
-func (m *Model) resetLogPane(unit, title string, deploy bool) {
+// it. Callers set logDeploy or logReboot right after, since only they know
+// which mutating stream they are opening.
+func (m *Model) resetLogPane(unit, title string) {
 	m.stopLogStream()
 	m.logGen++
 	m.mode = modeLogs
 	m.logUnit = unit
 	m.logTitle = title
-	m.logDeploy = deploy
+	m.logDeploy = false
+	m.logReboot = false
 	m.logLines = nil
 	m.logErr = nil
 	m.logDone = false
@@ -443,21 +456,31 @@ func (m *Model) resetLogPane(unit, title string, deploy bool) {
 }
 
 func (m *Model) openUnit(unit string) tea.Cmd {
-	m.resetLogPane(unit, "logs: "+unit, false)
+	m.resetLogPane(unit, "logs: "+unit)
 	return m.openLogStream(unit, m.logGen)
 }
 
 // startDeploy begins the mutating deploy stream in the log pane. It is only
 // reached after the user confirms, and closing the view cancels it.
 func (m *Model) startDeploy() tea.Cmd {
-	m.resetLogPane("deploy", "deploy: seasoning", true)
+	m.resetLogPane("deploy", "deploy: seasoning")
+	m.logDeploy = true
 	return m.openDeployStream(m.logGen)
+}
+
+// startReboot begins the reboot and its wait-for-recovery loop in the log
+// pane. It is only reached after the user confirms. Closing the view stops
+// waiting, but the reboot itself cannot be cancelled.
+func (m *Model) startReboot() tea.Cmd {
+	m.resetLogPane("reboot", "reboot")
+	m.logReboot = true
+	return m.openRebootStream(m.logGen)
 }
 
 // openNginxErrors streams the filtered nginx error log in the log pane. It is
 // the drilldown for the nginx line in the stats panel.
 func (m *Model) openNginxErrors() tea.Cmd {
-	m.resetLogPane("nginx", "errors: nginx", false)
+	m.resetLogPane("nginx", "errors: nginx")
 	return m.openNginxErrorStream(m.logGen)
 }
 
@@ -505,6 +528,10 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			switch {
 			case m.logDeploy:
 				return m, m.startDeploy()
+			case m.logReboot:
+				// Restarting a reboot would reboot the host again, so r does
+				// nothing here.
+				return m, nil
 			case m.logUnit == "nginx":
 				return m, m.openNginxErrors()
 			default:
@@ -518,6 +545,9 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if m.mode == modeConfirm {
 		switch key {
 		case "y", "enter":
+			if m.confirmReboot {
+				return m, m.startReboot()
+			}
 			return m, m.startDeploy()
 		case "n", "q", "esc", "backspace":
 			m.mode = modeSummary
@@ -544,7 +574,11 @@ func (m Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "d":
 		if m.selected < len(m.snap.Services) && m.snap.Services[m.selected].IsApp() {
 			m.mode = modeConfirm
+			m.confirmReboot = false
 		}
+	case "R":
+		m.mode = modeConfirm
+		m.confirmReboot = true
 	case "enter":
 		if len(m.snap.Services) == 0 {
 			return m, nil
@@ -574,6 +608,20 @@ func (m Model) View() tea.View {
 // viewConfirm asks the user to approve a mutating action.
 func (m Model) viewConfirm() string {
 	var b strings.Builder
+	if m.confirmReboot {
+		b.WriteString(titleStyle.Render("reboot the pi?"))
+		b.WriteString("\n\n")
+		b.WriteString(warnStyle.Render("Reboots the whole host. The monitor will wait for it to come back and report how long it took."))
+		b.WriteString("\n\n")
+		b.WriteString(labelStyle.Render("command"))
+		b.WriteString("\n")
+		b.WriteString(dimStyle.Render("  " + collect.RebootCommand))
+		b.WriteString("\n\n")
+		b.WriteString(dimStyle.Render("requires passwordless sudo for shutdown on the pi"))
+		b.WriteString("\n\n")
+		b.WriteString(dimStyle.Render("y confirm  n cancel"))
+		return b.String()
+	}
 	b.WriteString(titleStyle.Render("deploy seasoning?"))
 	b.WriteString("\n\n")
 	b.WriteString(warnStyle.Render("Updates the app checkout, runs migrations, and restarts the Rails service."))
@@ -640,9 +688,9 @@ func (m Model) viewSummary() string {
 	}
 
 	b.WriteString("\n")
-	hint := "j/k move  enter logs  e errors  r refresh  q quit"
+	hint := "j/k move  enter logs  e errors  R reboot  r refresh  q quit"
 	if m.selected < len(m.snap.Services) && m.snap.Services[m.selected].IsApp() {
-		hint = "j/k move  enter logs  e errors  d deploy  r refresh  q quit"
+		hint = "j/k move  enter logs  e errors  d deploy  R reboot  r refresh  q quit"
 	}
 	b.WriteString(dimStyle.Render(hint))
 	return b.String()
@@ -978,6 +1026,10 @@ func (m Model) streamStatus() string {
 	what := "stream"
 	if m.logDeploy {
 		what = "deploy"
+	} else if m.logReboot {
+		what = "reboot"
+	} else if m.logReboot {
+		what = "reboot"
 	}
 	switch {
 	case m.logErr != nil:

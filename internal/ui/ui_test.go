@@ -691,6 +691,7 @@ func (c *closingReader) Close() error               { return c.err }
 
 type fakeSource struct {
 	deploy io.ReadCloser
+	reboot io.ReadCloser
 	nginx  io.ReadCloser
 }
 
@@ -703,6 +704,7 @@ func (f fakeSource) StreamLogs(context.Context, string, int) (io.ReadCloser, err
 	return io.NopCloser(strings.NewReader("")), nil
 }
 func (f fakeSource) StreamDeploy(context.Context) (io.ReadCloser, error) { return f.deploy, nil }
+func (f fakeSource) StreamReboot(context.Context) (io.ReadCloser, error) { return f.reboot, nil }
 func (f fakeSource) StreamNginxErrors(context.Context, int) (io.ReadCloser, error) {
 	return f.nginx, nil
 }
@@ -798,5 +800,138 @@ func TestNginxFreshnessDrivesColour(t *testing.T) {
 	}
 	if !strings.Contains(m.View().Content, "38;5;214") {
 		t.Errorf("a stale nginx error should be amber:\n%s", m.View().Content)
+	}
+}
+
+func TestRebootAsksForConfirmation(t *testing.T) {
+	m := New(context.Background(), collect.Collector{}, 0, 0, 0)
+	m = update(m, tea.WindowSizeMsg{Width: 120, Height: 40})
+	m = update(m, snapshotMsg{snap: sampleSnapshot()})
+
+	m, cmd := updateCmd(m, runeKey('R'))
+	if m.mode != modeConfirm {
+		t.Fatalf("R should open the confirmation, mode = %v", m.mode)
+	}
+	if !m.confirmReboot {
+		t.Errorf("the confirmation should know it is a reboot")
+	}
+	if cmd != nil {
+		t.Errorf("the confirmation step must not start work yet")
+	}
+	view := m.View().Content
+	for _, want := range []string{"reboot the pi?", collect.RebootCommand, "y confirm"} {
+		if !strings.Contains(view, want) {
+			t.Errorf("confirmation missing %q\n%s", want, view)
+		}
+	}
+}
+
+func TestRebootCancelReturnsToSummary(t *testing.T) {
+	m := New(context.Background(), collect.Collector{}, 0, 0, 0)
+	m = update(m, snapshotMsg{snap: sampleSnapshot()})
+	m = update(m, runeKey('R'))
+	m = update(m, key(tea.Key{Code: tea.KeyEscape}))
+
+	if m.mode != modeSummary {
+		t.Errorf("escape should cancel the reboot, mode = %v", m.mode)
+	}
+	if m.logUnit == "reboot" {
+		t.Errorf("cancelling must not start the reboot")
+	}
+}
+
+func TestRebootConfirmStartsStream(t *testing.T) {
+	m := New(context.Background(), collect.Collector{}, 0, 0, 0)
+	m = update(m, tea.WindowSizeMsg{Width: 120, Height: 40})
+	m = update(m, snapshotMsg{snap: sampleSnapshot()})
+	m = update(m, runeKey('R'))
+
+	m, cmd := updateCmd(m, runeKey('y'))
+	if cmd == nil {
+		t.Fatalf("confirming should start the reboot stream")
+	}
+	if m.mode != modeLogs {
+		t.Errorf("reboot should open the log pane, mode = %v", m.mode)
+	}
+	if m.logUnit != "reboot" || m.logTitle != "reboot" {
+		t.Errorf("reboot pane identity = %q / %q", m.logUnit, m.logTitle)
+	}
+	if !m.logReboot {
+		t.Errorf("the pane should be flagged as a reboot")
+	}
+	if m.logDeploy {
+		t.Errorf("the pane must not be flagged as a deploy")
+	}
+}
+
+func TestRebootRestartDoesNotRebootAgain(t *testing.T) {
+	m := New(context.Background(), collect.Collector{}, 0, 0, 0)
+	m = update(m, snapshotMsg{snap: sampleSnapshot()})
+	m = update(m, runeKey('R'))
+	m, _ = updateCmd(m, runeKey('y'))
+
+	if !m.logReboot {
+		t.Fatalf("reboot pane should be flagged as a reboot")
+	}
+	gen := m.logGen
+	m, cmd := updateCmd(m, runeKey('r'))
+	if cmd != nil {
+		t.Errorf("r must not restart the reboot")
+	}
+	if m.logGen != gen || m.logTitle != "reboot" {
+		t.Errorf("r must leave the pane alone, gen %d -> %d, title %q", gen, m.logGen, m.logTitle)
+	}
+}
+
+func TestRebootStreamReportsSuccess(t *testing.T) {
+	src := fakeSource{reboot: &closingReader{r: strings.NewReader("requesting reboot\nseasoning.service is active; back up in 1m2s\n")}}
+	m := New(context.Background(), src, 0, 0, 0)
+	m = update(m, tea.WindowSizeMsg{Width: 120, Height: 40})
+	m = update(m, snapshotMsg{snap: sampleSnapshot()})
+	m = update(m, runeKey('R'))
+	m, cmd := updateCmd(m, runeKey('y'))
+
+	m = drain(m, cmd)
+	if !m.logDone || m.logErr != nil {
+		t.Fatalf("expected a clean finish, done=%v err=%v", m.logDone, m.logErr)
+	}
+	if !strings.Contains(m.View().Content, "reboot finished successfully") {
+		t.Errorf("expected a success banner:\n%s", m.View().Content)
+	}
+	if !strings.Contains(m.View().Content, "back up in 1m2s") {
+		t.Errorf("the progress line should be visible:\n%s", m.View().Content)
+	}
+}
+
+func TestRebootStreamReportsFailure(t *testing.T) {
+	src := fakeSource{reboot: &closingReader{r: strings.NewReader("requesting reboot\n"), err: errors.New("host did not come back")}}
+	m := New(context.Background(), src, 0, 0, 0)
+	m = update(m, tea.WindowSizeMsg{Width: 120, Height: 40})
+	m = update(m, snapshotMsg{snap: sampleSnapshot()})
+	m = update(m, runeKey('R'))
+	m, cmd := updateCmd(m, runeKey('y'))
+
+	m = drain(m, cmd)
+	if !m.logDone || m.logErr == nil {
+		t.Fatalf("expected the stream to finish with an error, done=%v err=%v", m.logDone, m.logErr)
+	}
+	if !strings.Contains(m.View().Content, "reboot failed: host did not come back") {
+		t.Errorf("expected a failure banner:\n%s", m.View().Content)
+	}
+}
+
+func TestDeployConfirmAfterCancelledReboot(t *testing.T) {
+	m := New(context.Background(), collect.Collector{}, 0, 0, 0)
+	m = update(m, snapshotMsg{snap: sampleSnapshot()})
+	m = update(m, runeKey('R'))
+	m = update(m, key(tea.Key{Code: tea.KeyEscape}))
+	m = update(m, runeKey('d'))
+
+	if m.confirmReboot {
+		t.Fatalf("d should confirm a deploy, not a reboot")
+	}
+	m, _ = updateCmd(m, runeKey('y'))
+	if !m.logDeploy || m.logReboot {
+		t.Fatalf("y after d should deploy, deploy=%v reboot=%v", m.logDeploy, m.logReboot)
 	}
 }
