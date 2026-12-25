@@ -332,7 +332,7 @@ func (m Model) openRebootStream(gen int) tea.Cmd {
 	})
 }
 
-// openUpgradeStream runs the apt full-upgrade.
+// openUpgradeStream runs rustup update and the apt full-upgrade.
 func (m Model) openUpgradeStream(gen int) tea.Cmd {
 	source := m.source
 	return m.openStream(gen, "upgrade", func(ctx context.Context) (io.ReadCloser, error) {
@@ -534,11 +534,12 @@ func (m *Model) startReboot() tea.Cmd {
 	return m.openRebootStream(m.logGen)
 }
 
-// startUpgrade begins the apt full-upgrade stream in the log pane. It is only
+// startUpgrade begins the upgrade stream (rustup update, then apt
+// full-upgrade) in the log pane. It is only
 // reached after the user confirms. Closing the view cancels the stream, but
 // apt on the remote side may keep running and finish on its own.
 func (m *Model) startUpgrade() tea.Cmd {
-	m.resetLogPane("upgrade", "upgrade: apt")
+	m.resetLogPane("upgrade", "upgrade: apt + rustup")
 	m.logUpgrade = true
 	return m.openUpgradeStream(m.logGen)
 }
@@ -739,7 +740,7 @@ func (m Model) viewConfirm() string {
 	if m.confirmUpgrade {
 		b.WriteString(titleStyle.Render(fmt.Sprintf("upgrade %d packages?", len(m.updates))))
 		b.WriteString("\n\n")
-		b.WriteString(warnStyle.Render("Runs apt full-upgrade on the host, applying every available upgrade. This can install, remove, and reconfigure packages."))
+		b.WriteString(warnStyle.Render("Runs rustup update and then apt full-upgrade on the host, applying every available upgrade. This can install, remove, and reconfigure packages."))
 		b.WriteString("\n\n")
 		b.WriteString(labelStyle.Render("command"))
 		b.WriteString("\n")

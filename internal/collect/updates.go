@@ -13,11 +13,12 @@ import (
 // nothing but upgrade lines.
 const UpgradesCommand = `apt list --upgradable 2>/dev/null`
 
-// UpgradeCommand applies all available package upgrades. Like DeployCommand
-// and RebootCommand it mutates the host, so callers must confirm before
-// running it. -y answers apt's prompt, since the ssh session is
-// non-interactive and cannot.
-const UpgradeCommand = `sudo apt full-upgrade -y`
+// UpgradeCommand updates the Rust toolchains and then applies all available
+// package upgrades. Like DeployCommand and RebootCommand it mutates the host,
+// so callers must confirm before running it. -y answers apt's prompt, since
+// the ssh session is non-interactive and cannot. rustup runs first so that a
+// toolchain failure is loud before apt touches any packages.
+const UpgradeCommand = `rustup update && sudo apt full-upgrade -y`
 
 // AptUpdateCommand refreshes the apt package lists from the network. It
 // needs sudo but changes no installed packages; -qq keeps it quiet, since

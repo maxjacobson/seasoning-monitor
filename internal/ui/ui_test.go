@@ -1157,7 +1157,7 @@ func TestUpgradeConfirmStartsStream(t *testing.T) {
 	if m.mode != modeLogs {
 		t.Errorf("upgrade should open the log pane, mode = %v", m.mode)
 	}
-	if m.logUnit != "upgrade" || m.logTitle != "upgrade: apt" {
+	if m.logUnit != "upgrade" || m.logTitle != "upgrade: apt + rustup" {
 		t.Errorf("upgrade pane identity = %q / %q", m.logUnit, m.logTitle)
 	}
 	if !m.logUpgrade || m.logDeploy || m.logReboot {
@@ -1198,7 +1198,7 @@ func TestUpgradeRestartDoesNotUpgradeAgain(t *testing.T) {
 	if cmd != nil {
 		t.Errorf("r must not restart the upgrade")
 	}
-	if m.logGen != gen || m.logTitle != "upgrade: apt" {
+	if m.logGen != gen || m.logTitle != "upgrade: apt + rustup" {
 		t.Errorf("r must leave the pane alone, gen %d -> %d, title %q", gen, m.logGen, m.logTitle)
 	}
 }
